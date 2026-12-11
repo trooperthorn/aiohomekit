@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import importlib
+import sys
+
 import pytest
 
 import aiohomekit.hkjson as hkjson
@@ -107,3 +110,75 @@ def test_loads_invalid_utf8_raises() -> None:
     """Test invalid utf-8 bytes raise ValueError."""
     with pytest.raises(ValueError, match="Failed to parse JSON"):
         hkjson.loads(b'{"a": "\xff",}')
+
+
+def test_hkjson_imports_without_orjson(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test hkjson does not depend on orjson."""
+    monkeypatch.setitem(sys.modules, "orjson", None)
+    assert importlib.reload(hkjson).loads(b'{"a": 1,}') == {"a": 1}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": 1e400}',
+        '{"a": "\\ud800"}',
+        '{"a": "\\udc00x",}',
+    ],
+)
+def test_loads_rejects_non_finite_and_lone_surrogates(document: str) -> None:
+    """Test values that are not valid JSON data raise ValueError."""
+    with pytest.raises(ValueError, match="Failed to parse JSON"):
+        hkjson.loads(document)
+
+
+def test_loads_surrogate_pair_and_escaped_backslash() -> None:
+    """Test a valid surrogate pair and a literal backslash-u text decode."""
+    assert hkjson.loads('{"a": "\\ud83d\\ude00", "b": "\\\\ud800"}') == {
+        "a": "\U0001f600",
+        "b": "\\ud800",
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b'\xef\xbb\xbf{"a": 1}', '{"a": 1}'.encode("utf-16")],
+)
+def test_loads_requires_utf8_bytes(raw: bytes) -> None:
+    """Test bytes must be UTF-8 without a byte order mark."""
+    with pytest.raises(ValueError, match="Failed to parse JSON"):
+        hkjson.loads(raw)
+
+
+def test_dump_bytes_compact() -> None:
+    """Test the body sent to accessories has no spaces and is bytes."""
+    assert (
+        hkjson.dump_bytes({"characteristics": [{"aid": 2, "iid": 15, "ev": True}]})
+        == b'{"characteristics":[{"aid":2,"iid":15,"ev":true}]}'
+    )
+
+
+def test_dump_bytes_non_str_keys_and_utf8() -> None:
+    """Test int keys become strings and text is written as raw UTF-8."""
+    assert hkjson.dump_bytes({1: "Küche", "b": None}) == '{"1":"Küche","b":null}'.encode()
+
+
+def test_dump_bytes_rejects_nan() -> None:
+    """Test a non-finite float is not sent to an accessory."""
+    with pytest.raises(hkjson.JSON_ENCODE_EXCEPTIONS):
+        hkjson.dump_bytes({"value": float("nan")})
+
+
+def test_dumps_returns_str() -> None:
+    """Test dumps returns the compact document as str."""
+    assert hkjson.dumps({"a": [1, 2]}) == '{"a":[1,2]}'
+
+
+def test_dumps_indented() -> None:
+    """Test the indented layout used for the pairing file and the CLI."""
+    assert hkjson.dumps_indented({"a": [1, {"b": None}], 2: {}}) == (
+        '{\n  "a": [\n    1,\n    {\n      "b": null\n    }\n  ],\n  "2": {}\n}'
+    )
