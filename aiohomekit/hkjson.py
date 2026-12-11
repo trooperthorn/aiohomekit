@@ -16,15 +16,15 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
-import orjson
-
 JSON_ENCODE_EXCEPTIONS = (TypeError, ValueError)
-JSON_DECODE_EXCEPTIONS = (json.JSONDecodeError, orjson.JSONDecodeError, ValueError)
+JSON_DECODE_EXCEPTIONS = (json.JSONDecodeError, ValueError)
 
 _TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(?=\s*[}\]])')
+_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F]")
 
 
 def _strip_trailing_commas(text: str) -> str:
@@ -32,35 +32,56 @@ def _strip_trailing_commas(text: str) -> str:
     return _TRAILING_COMMA_RE.sub(lambda match: match.group(1) or "", text)
 
 
+def _reject_constant(name: str) -> Any:
+    """Reject NaN, Infinity and -Infinity, which are not valid JSON."""
+    raise ValueError(f"Invalid constant {name}")
+
+
+def _parse_float(text: str) -> float:
+    """Reject numbers too large for a float instead of returning infinity."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Number out of range {text}")
+    return value
+
+
+def _decode(text: str) -> Any:
+    """Decode strict JSON text."""
+    result = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float)
+    if _SURROGATE_ESCAPE_RE.search(text):
+        # The decoder joins valid surrogate pairs; a lone one stays and cannot
+        # be encoded as UTF-8.
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+    return result
+
+
 def loads(s: str | bytes | bytearray | memoryview) -> Any:
     """Load json or fallback to stripping trailing commas.
 
-    We try to load the json with orjson, and if it
-    fails with JSONDecodeError we strip any trailing
-    commas and try again to accomodate devices that
-    use trailing commas in their json since iOS
-    allows it.
+    We try to load the json, and if it fails we strip any
+    trailing commas and try again to accomodate devices that
+    use trailing commas in their json since iOS allows it.
 
     This approach ensures only devices that produce
     the technically invalid json have to pay the
     price of the double decode attempt.
     """
     try:
-        return orjson.loads(s)
-    except orjson.JSONDecodeError:
+        text = s if isinstance(s, str) else bytes(s).decode("utf-8")
         try:
-            text = s if isinstance(s, str) else bytes(s).decode("utf-8")
-            return orjson.loads(_strip_trailing_commas(text))
-        except (orjson.JSONDecodeError, UnicodeDecodeError) as ex:
-            raise ValueError(f"Failed to parse JSON: {ex}") from ex
+            return _decode(text)
+        except json.JSONDecodeError:
+            return _decode(_strip_trailing_commas(text))
+    except ValueError as ex:
+        raise ValueError(f"Failed to parse JSON: {ex}") from ex
 
 
 def dumps(data: Any) -> str:
-    """JSON encoder that uses orjson."""
-    return dump_bytes(data).decode("utf-8")
+    """JSON encoder for compact text."""
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
-def dump_bytes(data: Any) -> str:
+def dump_bytes(data: Any) -> bytes:
     """JSON encoder that works with iOS.
 
     An iPhone sends JSON like this:
@@ -68,15 +89,10 @@ def dump_bytes(data: Any) -> str:
     {"characteristics":[{"iid":15,"aid":2,"ev":true}]}
 
     Some devices (Tado Internet Bridge) depend on this some of the time.
-
-    orjson natively generates output with no spaces.
     """
-    return orjson.dumps(data, option=orjson.OPT_NON_STR_KEYS)
+    return dumps(data).encode("utf-8")
 
 
 def dumps_indented(data: Any) -> str:
-    """JSON encoder that uses orjson with indent."""
-    return orjson.dumps(
-        data,
-        option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS,
-    ).decode("utf-8")
+    """JSON encoder with indent."""
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
